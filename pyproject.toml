@@ -1,0 +1,41 @@
+[project]
+name = "edge-history-mcp"
+version = "0.1.0"
+description = "Stdio MCP server exposing Microsoft Edge browsing history per profile"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Ade Bateman", email = "bateman@acm.org" }
+]
+requires-python = ">=3.12"
+keywords = ["mcp", "model-context-protocol", "edge", "browser-history", "copilot"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "mcp[cli]>=1.2.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/adrianba/edge-browser-mcp"
+Repository = "https://github.com/adrianba/edge-browser-mcp"
+Issues = "https://github.com/adrianba/edge-browser-mcp/issues"
+
+[project.scripts]
+edge-history-mcp = "edge_history_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.11.23,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]

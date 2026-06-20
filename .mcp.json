@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "edge-history": {
+      "type": "local",
+      "command": "uv",
+      "args": ["run", "edge-history-mcp"],
+      "tools": ["*"]
+    }
+  }
+}
