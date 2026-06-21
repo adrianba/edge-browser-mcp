@@ -10,8 +10,9 @@ A **stdio Model Context Protocol (MCP) server**, written in Python, that exposes
 **Microsoft Edge browsing history** to MCP clients. It provides two tools:
 
 - `list_profiles()` — list Edge browsing profiles (friendly names).
-- `get_history(profile, date, limit=10000)` — per-visit history entries for one
-  profile on one day.
+- `get_history(profile, date, start_time=None, end_time=None, limit=10000, offset=0)`
+  — a paginated page of per-visit history entries for one profile on one day, with
+  an optional intra-day time window.
 
 It is read-only with respect to Edge's data and targets **Windows + Edge**.
 
@@ -105,20 +106,30 @@ tests, and only wire it through `server.py`.
    accepted as a fallback. `get_history` resolves either. Duplicate friendly
    names are disambiguated by appending the directory id.
 
-5. **Local-timezone, DST-aware day boundaries.** A requested `date` is turned
-   into `[start, end)` by building **naive local** datetimes and calling
-   `.astimezone()`, which applies the correct offset **for that date** (handles
-   DST). Do **not** cache a single `now()` offset and reuse it — that was a bug
-   (`_local_day_bounds`). Visit times are rendered with `.astimezone()`
-   per-instant for the same reason.
+5. **Local-timezone, DST-aware day boundaries.** A requested `date` (plus optional
+   `start_time`/`end_time`) is turned into `[start, end)` by building **naive
+   local** datetimes and calling `.astimezone()`, which applies the correct offset
+   **for that date** (handles DST). Do **not** cache a single `now()` offset and
+   reuse it — that was a bug (`_local_window_bounds`). Visit times are rendered with
+   `.astimezone()` per-instant for the same reason.
 
 6. **Per-visit granularity.** One row per `visits` row (not deduplicated by URL),
    including `transition`, so callers see the actual browsing sequence.
 
-7. **Defensive limits and validation.**
+7. **Intra-day time window + pagination.** A whole day can be thousands of rows, so
+   `get_history` accepts an optional `HH:MM` `start_time`/`end_time` window (end is
+   **exclusive**; `start >= end` is an error) and pages via `limit`/`offset`. It
+   returns a `HistoryPage(entries, offset, limit, has_more, next_offset)`. `has_more`
+   is computed cheaply by fetching **`limit + 1`** rows (SQL `LIMIT ?+1 OFFSET ?`)
+   and checking whether the extra row came back; `next_offset` advances by `limit`
+   (the SQL window consumed), **not** the post-filter entry count, so a skipped
+   malformed-timestamp row can't desync paging.
+
+8. **Defensive limits and validation.**
    - `limit` defaults to `DEFAULT_HISTORY_LIMIT` (10k), capped at
-     `MAX_HISTORY_LIMIT` (50k); non-positive → default. Enforced with `LIMIT ?`.
-   - `date` must be `YYYY-MM-DD` (`_parse_date`).
+     `MAX_HISTORY_LIMIT` (50k); non-positive → default. `offset` clamps to `>= 0`.
+   - `date` must be `YYYY-MM-DD` (`_parse_date`); times must be `HH:MM`/`HH:MM:SS`
+     (`_parse_time`).
    - Profile directory ids are validated by `_is_safe_profile_dir` (reject empty,
      `.`/`..`, path separators, absolute paths) and `get_history` asserts the
      resolved `History` path stays under the User Data dir (path-traversal
@@ -129,15 +140,17 @@ tests, and only wire it through `server.py`.
 ## Public API surface (`edge.py`)
 
 - `list_profiles() -> list[Profile]`
-- `get_history(profile, date_str, limit=DEFAULT_HISTORY_LIMIT) -> list[HistoryEntry]`
-- Dataclasses `Profile(name, directory, is_default)` and
-  `HistoryEntry(visit_time, url, title, visit_count, typed_count, transition, url_id, visit_id)`
+- `get_history(profile, date_str, start_time=None, end_time=None, limit=DEFAULT_HISTORY_LIMIT, offset=0) -> HistoryPage`
+- Dataclasses `Profile(name, directory, is_default)`,
+  `HistoryEntry(visit_time, url, title, visit_count, typed_count, transition, url_id, visit_id)`,
+  and `HistoryPage(entries, offset, limit, has_more, next_offset)`
 - Helpers (pure, unit-tested): `chrome_time_to_datetime`, `datetime_to_chrome_time`,
-  `decode_transition`, `_local_day_bounds`, `_is_safe_profile_dir`.
+  `decode_transition`, `_parse_time`, `_local_window_bounds`, `_is_safe_profile_dir`.
 - `EdgeHistoryError` — the only exception type that should reach `server.py`.
 
 `server.py` exposes `list_profiles` and `get_history` as `@mcp.tool()` wrappers
-returning plain dicts (via `profile_to_dict` / `entry_to_dict`).
+returning plain dicts (via `profile_to_dict` / `page_to_dict`). `get_history`
+returns the `HistoryPage` shape as a dict (`entries` + paging metadata).
 
 ## Build, run, and test
 
@@ -177,10 +190,11 @@ users can pin `uvx --from git+<url>@vX.Y.Z`. Not published to PyPI yet, but the
   fixture). Reuse/extend this fixture for new behavior.
 - Cover both the pure helpers (timestamp round-trip, transition decode,
   `_is_safe_profile_dir`) and end-to-end `get_history`/`list_profiles` paths
-  (day filtering, limit, unknown profile, invalid date, empty day, unsafe dir).
+  (day filtering, time window, limit, pagination, unknown profile, invalid date,
+  invalid time, empty day, unsafe dir).
 - Manual smoke test against real data (Windows + Edge): call
-  `edge.get_history("Profile 1", "<today>")`, or drive the stdio server with an
-  MCP `ClientSession` (`mcp.client.stdio.stdio_client`) and call the tools.
+  `edge.get_history("Profile 1", "<today>").entries`, or drive the stdio server
+  with an MCP `ClientSession` (`mcp.client.stdio.stdio_client`) and call the tools.
 
 ## MCP client / Copilot CLI integration
 

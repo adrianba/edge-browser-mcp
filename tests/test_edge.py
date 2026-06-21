@@ -121,8 +121,12 @@ def test_list_profiles_skips_guest_and_uses_friendly_names(edge_env: Path) -> No
 
 
 def test_get_history_filters_to_day(edge_env: Path) -> None:
-    entries = edge.get_history("Personal", "2024-03-15")
+    page = edge.get_history("Personal", "2024-03-15")
+    entries = page.entries
     assert len(entries) == 2
+    assert page.has_more is False
+    assert page.next_offset is None
+    assert page.offset == 0
     urls = [e.url for e in entries]
     assert urls == ["https://example.com/a", "https://example.com/b"]
     first = entries[0]
@@ -134,20 +138,73 @@ def test_get_history_filters_to_day(edge_env: Path) -> None:
 
 
 def test_get_history_accepts_directory_id(edge_env: Path) -> None:
-    entries = edge.get_history("Default", "2024-03-15")
-    assert len(entries) == 2
+    page = edge.get_history("Default", "2024-03-15")
+    assert len(page.entries) == 2
 
 
 def test_get_history_respects_limit(edge_env: Path) -> None:
-    entries = edge.get_history("Personal", "2024-03-15", limit=1)
-    assert len(entries) == 1
+    page = edge.get_history("Personal", "2024-03-15", limit=1)
+    assert len(page.entries) == 1
     # Limit keeps the earliest visits (ascending order).
-    assert entries[0].url == "https://example.com/a"
+    assert page.entries[0].url == "https://example.com/a"
+    assert page.has_more is True
+    assert page.next_offset == 1
 
 
 def test_get_history_limit_non_positive_uses_default(edge_env: Path) -> None:
-    assert len(edge.get_history("Personal", "2024-03-15", limit=0)) == 2
-    assert len(edge.get_history("Personal", "2024-03-15", limit=-5)) == 2
+    assert len(edge.get_history("Personal", "2024-03-15", limit=0).entries) == 2
+    assert len(edge.get_history("Personal", "2024-03-15", limit=-5).entries) == 2
+
+
+def test_get_history_start_time_window(edge_env: Path) -> None:
+    # Excludes the 09:00 visit, keeps the 18:30 one.
+    page = edge.get_history("Personal", "2024-03-15", start_time="12:00")
+    assert [e.url for e in page.entries] == ["https://example.com/b"]
+
+
+def test_get_history_end_time_window(edge_env: Path) -> None:
+    # Keeps the 09:00 visit, excludes the 18:30 one (end is exclusive).
+    page = edge.get_history("Personal", "2024-03-15", end_time="12:00")
+    assert [e.url for e in page.entries] == ["https://example.com/a"]
+
+
+def test_get_history_both_time_bounds(edge_env: Path) -> None:
+    page = edge.get_history(
+        "Personal", "2024-03-15", start_time="08:00", end_time="19:00"
+    )
+    assert len(page.entries) == 2
+
+
+def test_get_history_invalid_time(edge_env: Path) -> None:
+    with pytest.raises(edge.EdgeHistoryError):
+        edge.get_history("Personal", "2024-03-15", start_time="9am")
+
+
+def test_get_history_bad_time_range(edge_env: Path) -> None:
+    with pytest.raises(edge.EdgeHistoryError):
+        edge.get_history(
+            "Personal", "2024-03-15", start_time="18:00", end_time="09:00"
+        )
+
+
+def test_get_history_pagination(edge_env: Path) -> None:
+    page1 = edge.get_history("Personal", "2024-03-15", limit=1, offset=0)
+    assert [e.url for e in page1.entries] == ["https://example.com/a"]
+    assert page1.has_more is True
+    assert page1.next_offset == 1
+
+    page2 = edge.get_history("Personal", "2024-03-15", limit=1, offset=page1.next_offset)
+    assert [e.url for e in page2.entries] == ["https://example.com/b"]
+    assert page2.has_more is False
+    assert page2.next_offset is None
+    assert page2.offset == 1
+
+
+def test_get_history_offset_past_end(edge_env: Path) -> None:
+    page = edge.get_history("Personal", "2024-03-15", offset=99)
+    assert page.entries == []
+    assert page.has_more is False
+    assert page.next_offset is None
 
 
 def test_is_safe_profile_dir() -> None:
@@ -172,4 +229,7 @@ def test_get_history_invalid_date(edge_env: Path) -> None:
 
 
 def test_get_history_empty_day(edge_env: Path) -> None:
-    assert edge.get_history("Personal", "2024-03-14") == []
+    page = edge.get_history("Personal", "2024-03-14")
+    assert page.entries == []
+    assert page.has_more is False
+    assert page.next_offset is None

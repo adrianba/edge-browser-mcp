@@ -3,6 +3,7 @@
 from .edge import (
     EdgeHistoryError,
     HistoryEntry,
+    HistoryPage,
     Profile,
     get_history,
     list_profiles,
@@ -11,6 +12,7 @@ from .edge import (
 __all__ = [
     "EdgeHistoryError",
     "HistoryEntry",
+    "HistoryPage",
     "Profile",
     "get_history",
     "list_profiles",

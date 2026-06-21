@@ -61,17 +61,35 @@ Lists available Edge browsing profiles. Returns a list of objects:
 
 Use `name` (or `directory`) as the `profile` argument to `get_history`.
 
-### `get_history(profile, date)`
+### `get_history(profile, date, start_time=None, end_time=None, limit=10000, offset=0)`
 
-Returns per-visit history entries for a profile on a single day.
+Returns a page of per-visit history entries for a profile on a single day. A busy
+day can hold thousands of visits, so the result is **paginated** and can be
+narrowed to an intra-day **time window**.
 
 - `profile` — friendly name from `list_profiles`, or a directory id.
 - `date` — `YYYY-MM-DD`. Day boundaries are interpreted in the **local machine
   timezone** (DST-aware).
-- `limit` — optional maximum number of entries to return (default `10000`,
-  capped at `50000`; non-positive values fall back to the default).
+- `start_time` — optional lower bound within the day, `HH:MM` (24-hour, local).
+  Defaults to the start of the day.
+- `end_time` — optional upper bound within the day, `HH:MM` (local, **exclusive**).
+  Defaults to the end of the day. Must be later than `start_time`.
+- `limit` — optional maximum number of entries to return per page (default
+  `10000`, capped at `50000`; non-positive values fall back to the default).
+- `offset` — optional number of entries to skip from the start of the window, for
+  paging through large results (default `0`).
 
-Each entry contains:
+The result is an object:
+
+| Field         | Description                                                   |
+| ------------- | ------------------------------------------------------------- |
+| `entries`     | List of visit entries (see below), ordered ascending by time. |
+| `offset`      | The offset that was applied.                                  |
+| `limit`       | The page size that was applied.                               |
+| `has_more`    | `true` if more entries follow this page.                      |
+| `next_offset` | Offset to request the next page, or `null` when `has_more` is `false`. |
+
+Each entry in `entries` contains:
 
 | Field         | Description                                                   |
 | ------------- | ------------------------------------------------------------- |
@@ -84,7 +102,12 @@ Each entry contains:
 | `url_id`      | Internal `urls.id`.                                           |
 | `visit_id`    | Internal `visits.id`.                                         |
 
-Entries are ordered ascending by visit time.
+**Fetching part of a day.** Pass `start_time`/`end_time` to pull a narrow window
+instead of the whole day, e.g. `get_history("Work", "2024-03-15", start_time="09:00",
+end_time="10:00")`.
+
+**Paging through a large day.** Start with `offset=0`; if the result has
+`has_more=true`, call again with `offset=next_offset` until `has_more` is `false`.
 
 ## MCP client configuration
 

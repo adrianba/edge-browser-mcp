@@ -21,7 +21,7 @@ import sqlite3
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -80,6 +80,17 @@ class HistoryEntry:
     visit_id: int
 
 
+@dataclass(frozen=True)
+class HistoryPage:
+    """A page of history entries plus pagination metadata."""
+
+    entries: list[HistoryEntry]
+    offset: int
+    limit: int
+    has_more: bool
+    next_offset: int | None
+
+
 def user_data_dir() -> Path:
     """Return the Edge ``User Data`` directory, honoring an override env var."""
     override = os.environ.get("EDGE_USER_DATA_DIR")
@@ -112,15 +123,48 @@ def decode_transition(transition: int) -> str:
     return _TRANSITION_CORE_TYPES.get(transition & _TRANSITION_CORE_MASK, "unknown")
 
 
-def _local_day_bounds(day: date) -> tuple[datetime, datetime]:
-    """Return DST-correct local [start, end) datetimes for ``day``.
+def _parse_time(value: str) -> time:
+    """Parse an ``HH:MM`` (or ``HH:MM:SS``) clock string into a ``time``."""
+    for fmt in ("%H:%M", "%H:%M:%S"):
+        try:
+            return datetime.strptime(value, fmt).time()
+        except ValueError:
+            continue
+    raise EdgeHistoryError(
+        f"Invalid time {value!r}; expected format HH:MM (24-hour) or HH:MM:SS."
+    )
 
-    Building naive local datetimes and calling ``.astimezone()`` lets the OS
-    apply the correct UTC offset for that specific date, rather than reusing a
-    single cached offset that may be wrong across a DST boundary.
+
+def _local_window_bounds(
+    day: date, start_time: str | None, end_time: str | None
+) -> tuple[datetime, datetime]:
+    """Return DST-correct local [start, end) datetimes for a sub-window of ``day``.
+
+    ``start_time``/``end_time`` are optional ``HH:MM`` strings. Defaults span the
+    whole day: start at ``00:00`` and end at the next day's ``00:00`` (exclusive).
+    Naive local datetimes are converted with ``.astimezone()`` so the OS applies
+    the correct UTC offset for that date (DST-aware).
     """
-    start = datetime(day.year, day.month, day.day).astimezone()
-    end = (datetime(day.year, day.month, day.day) + timedelta(days=1)).astimezone()
+    if start_time is None:
+        start = datetime(day.year, day.month, day.day).astimezone()
+    else:
+        t = _parse_time(start_time)
+        start = datetime(
+            day.year, day.month, day.day, t.hour, t.minute, t.second
+        ).astimezone()
+
+    if end_time is None:
+        end = (datetime(day.year, day.month, day.day) + timedelta(days=1)).astimezone()
+    else:
+        t = _parse_time(end_time)
+        end = datetime(
+            day.year, day.month, day.day, t.hour, t.minute, t.second
+        ).astimezone()
+
+    if start >= end:
+        raise EdgeHistoryError(
+            "Invalid time range: start_time must be earlier than end_time."
+        )
     return start, end
 
 
@@ -244,12 +288,22 @@ def _parse_date(date_str: str) -> date:
 
 
 def get_history(
-    profile: str, date_str: str, limit: int = DEFAULT_HISTORY_LIMIT
-) -> list[HistoryEntry]:
-    """Return per-visit history entries for ``profile`` on the given day.
+    profile: str,
+    date_str: str,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    limit: int = DEFAULT_HISTORY_LIMIT,
+    offset: int = 0,
+) -> HistoryPage:
+    """Return a page of per-visit history entries for ``profile`` on a day.
 
     The day's boundaries are computed in the local machine timezone (DST-aware).
-    At most ``limit`` entries are returned (capped at ``MAX_HISTORY_LIMIT``).
+    Optional ``start_time``/``end_time`` (``HH:MM``, local) narrow the query to a
+    sub-window of the day; by default the whole day is used.
+
+    Results are paginated: at most ``limit`` entries (capped at
+    ``MAX_HISTORY_LIMIT``) starting at ``offset`` are returned, wrapped in a
+    :class:`HistoryPage` carrying ``has_more`` and ``next_offset``.
     """
     resolved = _resolve_profile(profile)
     day = _parse_date(date_str)
@@ -258,7 +312,10 @@ def get_history(
         limit = DEFAULT_HISTORY_LIMIT
     limit = min(limit, MAX_HISTORY_LIMIT)
 
-    start, end = _local_day_bounds(day)
+    if not offset or offset < 0:
+        offset = 0
+
+    start, end = _local_window_bounds(day, start_time, end_time)
     start_us = datetime_to_chrome_time(start)
     end_us = datetime_to_chrome_time(end)
 
@@ -284,17 +341,23 @@ def get_history(
         JOIN urls u ON v.url = u.id
         WHERE v.visit_time >= ? AND v.visit_time < ?
         ORDER BY v.visit_time ASC
-        LIMIT ?
+        LIMIT ? OFFSET ?
     """
+
+    # Fetch one extra row to detect whether more entries follow this page.
+    fetch_limit = limit + 1
 
     entries: list[HistoryEntry] = []
     with _open_history_snapshot(history_path) as conn:
         try:
-            rows = conn.execute(query, (start_us, end_us, limit)).fetchall()
+            rows = conn.execute(
+                query, (start_us, end_us, fetch_limit, offset)
+            ).fetchall()
         except sqlite3.Error as exc:
             raise EdgeHistoryError(f"Failed to query Edge history: {exc}") from exc
 
-        for row in rows:
+        has_more = len(rows) > limit
+        for row in rows[:limit]:
             visit_id, visit_time, transition, url_id, url, title, visit_count, typed_count = row
             try:
                 visit_iso = chrome_time_to_datetime(visit_time).isoformat()
@@ -313,7 +376,17 @@ def get_history(
                     visit_id=visit_id,
                 )
             )
-    return entries
+
+    # Advance by the SQL window consumed (``limit``), not the post-filter entry
+    # count, so a rare skipped malformed-timestamp row cannot desync paging.
+    next_offset = offset + limit if has_more else None
+    return HistoryPage(
+        entries=entries,
+        offset=offset,
+        limit=limit,
+        has_more=has_more,
+        next_offset=next_offset,
+    )
 
 
 def profile_to_dict(profile: Profile) -> dict:
@@ -322,3 +395,13 @@ def profile_to_dict(profile: Profile) -> dict:
 
 def entry_to_dict(entry: HistoryEntry) -> dict:
     return asdict(entry)
+
+
+def page_to_dict(page: HistoryPage) -> dict:
+    return {
+        "entries": [entry_to_dict(e) for e in page.entries],
+        "offset": page.offset,
+        "limit": page.limit,
+        "has_more": page.has_more,
+        "next_offset": page.next_offset,
+    }
