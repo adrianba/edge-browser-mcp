@@ -8,6 +8,8 @@ It lets an MCP client:
 - **List Edge profiles** by their friendly names.
 - **Fetch history for a given day** for a given profile, returning one entry per
   page visit with timestamp, URL, title, and other metadata.
+- **Summarize a day's browsing** hour by hour as **domains only**, without
+  exposing full URLs.
 
 The server only reads Edge data and never modifies it. Because Edge keeps the
 live `History` database locked while running, the server copies it (together with
@@ -39,7 +41,7 @@ copilot              # start a session and ask it to use the edge-history tools
 To pin to a released version (recommended for stability), append a tag:
 
 ```sh
-copilot mcp add edge-history -- uvx --from git+https://github.com/adrianba/edge-browser-mcp@v0.1.1 edge-history-mcp
+copilot mcp add edge-history -- uvx --from git+https://github.com/adrianba/edge-browser-mcp@v0.2.0 edge-history-mcp
 ```
 
 ## Requirements
@@ -112,6 +114,81 @@ end_time="10:00")`.
 
 **Paging through a large day.** Start with `offset=0`; if the result has
 `has_more=true`, call again with `offset=next_offset` until `has_more` is `false`.
+
+> **Privacy note.** `get_history` returns URLs **verbatim**, and URLs can embed
+> auth tokens, session ids, password-reset links or pre-signed URLs. For
+> questions like "what did I browse today?", prefer `get_history_summary` below
+> and only reach for `get_history` when specific URLs or titles are needed.
+
+### `get_history_summary(profile, date, start_time=None, end_time=None, group_by="hour", limit=10000, offset=0)`
+
+Returns an **aggregated, privacy-preserving** view of the same window as
+`get_history`: visits grouped into local-time hour buckets with **domains only**.
+
+It intentionally returns **no full URLs, query strings or fragments** — only
+normalized domains (e.g. `www.github.com` -> `github.com`). Only `http`/`https`
+visits are aggregated; `file:`, `edge:`, `chrome:`, extension and other non-web
+URLs are excluded (and counted so clients can explain the omission).
+
+- `profile`, `date`, `start_time`, `end_time`, `limit`, `offset` — identical
+  semantics to `get_history` (same profile resolution, DST-aware local day/window
+  boundaries, limit cap and pagination; `limit`/`offset` page over the underlying
+  visit rows).
+- `group_by` — bucket granularity. Currently only `"hour"` is supported.
+
+The result is an object:
+
+| Field                     | Description                                                        |
+| ------------------------- | ------------------------------------------------------------------ |
+| `profile`                 | Resolved profile friendly name.                                    |
+| `date`                    | The requested date.                                                |
+| `group_by`                | The bucket granularity applied (`hour`).                           |
+| `timezone`                | IANA timezone used for bucketing.                                  |
+| `entries_considered`      | Visit rows examined in this page.                                  |
+| `web_entries`             | Rows counted in the buckets.                                       |
+| `non_web_entries_skipped` | Rows skipped because they were not `http`/`https`.                 |
+| `buckets`                 | Hour buckets, ordered ascending (see below).                       |
+| `offset` / `limit`        | The paging window that was applied.                                |
+| `has_more`                | `true` if more visit rows follow this page.                        |
+| `next_offset`             | Offset for the next page, or `null` when `has_more` is `false`.    |
+
+Each bucket contains:
+
+| Field              | Description                                                              |
+| ------------------ | ------------------------------------------------------------------------ |
+| `hour`             | Local ISO-8601 timestamp of the start of the hour.                       |
+| `label`            | Friendly hour label, e.g. `8 AM`.                                        |
+| `total_web_visits` | Number of web visits in the bucket.                                      |
+| `sites`            | `{ "domain", "visits" }` entries, sorted by visits descending then domain ascending. |
+
+Example:
+
+```json
+{
+  "profile": "Profile 2",
+  "date": "2026-08-05",
+  "group_by": "hour",
+  "timezone": "America/Los_Angeles",
+  "entries_considered": 206,
+  "web_entries": 206,
+  "non_web_entries_skipped": 0,
+  "buckets": [
+    {
+      "hour": "2026-08-05T08:00:00-07:00",
+      "label": "8 AM",
+      "total_web_visits": 48,
+      "sites": [
+        { "domain": "map.pscleanair.org", "visits": 47 },
+        { "domain": "inciweb.nwcg.gov", "visits": 1 }
+      ]
+    }
+  ],
+  "offset": 0,
+  "limit": 10000,
+  "has_more": false,
+  "next_offset": null
+}
+```
 
 ## MCP client configuration
 
@@ -239,8 +316,12 @@ Browsing history is sensitive personal data. Be aware:
 
 - The server exposes the **full history of every profile** to whichever MCP
   client launches it. Only enable it with clients you trust.
-- History URLs are returned **verbatim** and may embed secrets (auth/session
-  tokens, password-reset links, pre-signed URLs). Treat tool output as sensitive.
+- `get_history` returns URLs **verbatim**; they may embed secrets (auth/session
+  tokens, password-reset links, pre-signed URLs). Treat tool output as sensitive
+  and only request full URLs when they are actually needed.
+- `get_history_summary` is the lower-risk default: it deliberately returns
+  **domains only**, dropping paths, query strings and fragments, and skips
+  non-web (`file:`, `edge:`, `chrome:`, extension) URLs entirely.
 - A plaintext copy of the `History` database is written to a temporary directory
   for the duration of each query and then deleted.
 - Reads are strictly read-only; Edge's own data is never modified.

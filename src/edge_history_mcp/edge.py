@@ -24,6 +24,7 @@ from dataclasses import dataclass, asdict
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from tzlocal import get_localzone
@@ -124,6 +125,42 @@ class HistoryPage:
     next_offset: int | None
 
 
+@dataclass(frozen=True)
+class SiteVisits:
+    """Aggregated visit count for a single domain within a bucket."""
+
+    domain: str
+    visits: int
+
+
+@dataclass(frozen=True)
+class SummaryBucket:
+    """A time bucket of aggregated, domain-only browsing activity."""
+
+    hour: str  # ISO-8601 local time of the start of the bucket
+    label: str  # human-friendly hour label, e.g. "8 AM"
+    total_web_visits: int
+    sites: list[SiteVisits]
+
+
+@dataclass(frozen=True)
+class HistorySummary:
+    """A privacy-preserving, domain-only summary of a page of history."""
+
+    profile: str
+    date: str
+    group_by: str
+    timezone: str
+    entries_considered: int
+    web_entries: int
+    non_web_entries_skipped: int
+    buckets: list[SummaryBucket]
+    offset: int
+    limit: int
+    has_more: bool
+    next_offset: int | None
+
+
 def user_data_dir() -> Path:
     """Return the Edge ``User Data`` directory, honoring an override env var."""
     override = os.environ.get("EDGE_USER_DATA_DIR")
@@ -156,6 +193,38 @@ def datetime_to_chrome_time(dt: datetime) -> int:
 def decode_transition(transition: int) -> str:
     """Decode the core page-transition type from a ``visits.transition`` value."""
     return _TRANSITION_CORE_TYPES.get(transition & _TRANSITION_CORE_MASK, "unknown")
+
+
+def normalize_web_domain(url: str) -> str | None:
+    """Return the normalized domain of a web URL, or ``None`` if it is not one.
+
+    Only ``http``/``https`` URLs are considered web URLs; ``file:``, ``edge:``,
+    ``chrome:``, extension and other schemes yield ``None``. The host is
+    lower-cased, stripped of any ``www.`` prefix, trailing dot, port and
+    credentials. Query strings and fragments are discarded entirely, so no URL
+    detail beyond the domain survives.
+    """
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        # Malformed URL (e.g. invalid IPv6 literal): skip it explicitly.
+        return None
+    if parts.scheme.lower() not in {"http", "https"} or not host:
+        return None
+    host = host.strip().lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host or None
+
+
+def _hour_label(hour: int) -> str:
+    """Format an hour-of-day (0-23) as a friendly 12-hour label, e.g. ``8 AM``."""
+    suffix = "AM" if hour < 12 else "PM"
+    display = hour % 12 or 12
+    return f"{display} {suffix}"
 
 
 def _parse_time(value: str) -> time:
@@ -323,6 +392,97 @@ def _parse_date(date_str: str) -> date:
         ) from exc
 
 
+@dataclass(frozen=True)
+class _QueryPlan:
+    """Resolved, validated inputs shared by the history query entry points."""
+
+    profile: Profile
+    tz: tzinfo
+    start_us: int
+    end_us: int
+    history_path: Path
+    limit: int
+    offset: int
+
+
+_VISITS_QUERY = """
+    SELECT v.id, v.visit_time, v.transition,
+           u.id, u.url, u.title, u.visit_count, u.typed_count
+    FROM visits v
+    JOIN urls u ON v.url = u.id
+    WHERE v.visit_time >= ? AND v.visit_time < ?
+    ORDER BY v.visit_time ASC
+    LIMIT ? OFFSET ?
+"""
+
+
+def _plan_query(
+    profile: str,
+    date_str: str,
+    start_time: str | None,
+    end_time: str | None,
+    limit: int,
+    offset: int,
+) -> _QueryPlan:
+    """Resolve the profile, window bounds, paging and History path for a query."""
+    resolved = _resolve_profile(profile)
+    day = _parse_date(date_str)
+
+    if not limit or limit <= 0:
+        limit = DEFAULT_HISTORY_LIMIT
+    limit = min(limit, MAX_HISTORY_LIMIT)
+
+    if not offset or offset < 0:
+        offset = 0
+
+    tz = local_timezone()
+    start, end = _local_window_bounds(day, start_time, end_time, tz=tz)
+
+    base = user_data_dir()
+    history_path = base / resolved.directory / "History"
+
+    # Defense in depth: ensure the resolved path stays under the User Data dir.
+    try:
+        if not history_path.resolve().is_relative_to(base.resolve()):
+            raise EdgeHistoryError("Resolved history path escapes the Edge data directory.")
+    except OSError as exc:
+        raise EdgeHistoryError(f"Unable to access history database: {exc}") from exc
+
+    if not history_path.is_file():
+        raise EdgeHistoryError(
+            f"History database not found for profile {resolved.name!r}."
+        )
+
+    return _QueryPlan(
+        profile=resolved,
+        tz=tz,
+        start_us=datetime_to_chrome_time(start),
+        end_us=datetime_to_chrome_time(end),
+        history_path=history_path,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def _fetch_visit_rows(plan: _QueryPlan) -> tuple[list[tuple], bool]:
+    """Fetch one page of visit rows, plus whether more rows follow.
+
+    One extra row beyond ``plan.limit`` is fetched to detect ``has_more``
+    cheaply; it is dropped from the returned rows.
+    """
+    with _open_history_snapshot(plan.history_path) as conn:
+        try:
+            rows = conn.execute(
+                _VISITS_QUERY,
+                (plan.start_us, plan.end_us, plan.limit + 1, plan.offset),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise EdgeHistoryError(f"Failed to query Edge history: {exc}") from exc
+
+    has_more = len(rows) > plan.limit
+    return rows[: plan.limit], has_more
+
+
 def get_history(
     profile: str,
     date_str: str,
@@ -344,86 +504,128 @@ def get_history(
     ``MAX_HISTORY_LIMIT``) starting at ``offset`` are returned, wrapped in a
     :class:`HistoryPage` carrying ``has_more`` and ``next_offset``.
     """
-    resolved = _resolve_profile(profile)
-    day = _parse_date(date_str)
-
-    if not limit or limit <= 0:
-        limit = DEFAULT_HISTORY_LIMIT
-    limit = min(limit, MAX_HISTORY_LIMIT)
-
-    if not offset or offset < 0:
-        offset = 0
-
-    tz = local_timezone()
-    start, end = _local_window_bounds(day, start_time, end_time, tz=tz)
-    start_us = datetime_to_chrome_time(start)
-    end_us = datetime_to_chrome_time(end)
-
-    base = user_data_dir()
-    history_path = base / resolved.directory / "History"
-
-    # Defense in depth: ensure the resolved path stays under the User Data dir.
-    try:
-        if not history_path.resolve().is_relative_to(base.resolve()):
-            raise EdgeHistoryError("Resolved history path escapes the Edge data directory.")
-    except OSError as exc:
-        raise EdgeHistoryError(f"Unable to access history database: {exc}") from exc
-
-    if not history_path.is_file():
-        raise EdgeHistoryError(
-            f"History database not found for profile {resolved.name!r}."
-        )
-
-    query = """
-        SELECT v.id, v.visit_time, v.transition,
-               u.id, u.url, u.title, u.visit_count, u.typed_count
-        FROM visits v
-        JOIN urls u ON v.url = u.id
-        WHERE v.visit_time >= ? AND v.visit_time < ?
-        ORDER BY v.visit_time ASC
-        LIMIT ? OFFSET ?
-    """
-
-    # Fetch one extra row to detect whether more entries follow this page.
-    fetch_limit = limit + 1
+    plan = _plan_query(profile, date_str, start_time, end_time, limit, offset)
+    rows, has_more = _fetch_visit_rows(plan)
 
     entries: list[HistoryEntry] = []
-    with _open_history_snapshot(history_path) as conn:
+    for row in rows:
+        visit_id, visit_time, transition, url_id, url, title, visit_count, typed_count = row
         try:
-            rows = conn.execute(
-                query, (start_us, end_us, fetch_limit, offset)
-            ).fetchall()
-        except sqlite3.Error as exc:
-            raise EdgeHistoryError(f"Failed to query Edge history: {exc}") from exc
-
-        has_more = len(rows) > limit
-        for row in rows[:limit]:
-            visit_id, visit_time, transition, url_id, url, title, visit_count, typed_count = row
-            try:
-                visit_iso = chrome_time_to_datetime(visit_time, tz=tz).isoformat()
-            except (OverflowError, OSError, ValueError, TypeError):
-                # Skip rows with a malformed/out-of-range timestamp.
-                continue
-            entries.append(
-                HistoryEntry(
-                    visit_time=visit_iso,
-                    url=url or "",
-                    title=title or "",
-                    visit_count=visit_count,
-                    typed_count=typed_count,
-                    transition=decode_transition(transition),
-                    url_id=url_id,
-                    visit_id=visit_id,
-                )
+            visit_iso = chrome_time_to_datetime(visit_time, tz=plan.tz).isoformat()
+        except (OverflowError, OSError, ValueError, TypeError):
+            # Skip rows with a malformed/out-of-range timestamp.
+            continue
+        entries.append(
+            HistoryEntry(
+                visit_time=visit_iso,
+                url=url or "",
+                title=title or "",
+                visit_count=visit_count,
+                typed_count=typed_count,
+                transition=decode_transition(transition),
+                url_id=url_id,
+                visit_id=visit_id,
             )
+        )
 
     # Advance by the SQL window consumed (``limit``), not the post-filter entry
     # count, so a rare skipped malformed-timestamp row cannot desync paging.
-    next_offset = offset + limit if has_more else None
+    next_offset = plan.offset + plan.limit if has_more else None
     return HistoryPage(
         entries=entries,
-        offset=offset,
-        limit=limit,
+        offset=plan.offset,
+        limit=plan.limit,
+        has_more=has_more,
+        next_offset=next_offset,
+    )
+
+
+def get_history_summary(
+    profile: str,
+    date_str: str,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    group_by: str = "hour",
+    limit: int = DEFAULT_HISTORY_LIMIT,
+    offset: int = 0,
+) -> HistorySummary:
+    """Return a privacy-preserving, domain-only summary of a page of history.
+
+    Uses exactly the same profile resolution, date/time parsing, DST-aware local
+    window bounds, database snapshot and pagination semantics as
+    :func:`get_history`, but aggregates the visits instead of returning them:
+
+    * Only ``http``/``https`` URLs are counted; other schemes (``file:``,
+      ``edge:``, ``chrome:``, extensions, …) are skipped and merely counted.
+    * Full URLs, query strings and fragments are never returned — only
+      normalized domains (see :func:`normalize_web_domain`).
+
+    ``group_by`` currently supports ``"hour"`` only: visits are bucketed by the
+    local hour they occurred in, ordered ascending, and the domains inside each
+    bucket are sorted by visit count descending then domain ascending.
+    """
+    group = (group_by or "hour").strip().lower()
+    if group != "hour":
+        raise EdgeHistoryError(
+            f"Unsupported group_by {group_by!r}; supported values: 'hour'."
+        )
+
+    plan = _plan_query(profile, date_str, start_time, end_time, limit, offset)
+    rows, has_more = _fetch_visit_rows(plan)
+
+    entries_considered = 0
+    web_entries = 0
+    non_web_entries_skipped = 0
+    # hour start -> domain -> visit count
+    buckets: dict[datetime, dict[str, int]] = {}
+
+    for row in rows:
+        visit_time, url = row[1], row[4]
+        try:
+            visited_at = chrome_time_to_datetime(visit_time, tz=plan.tz)
+        except (OverflowError, OSError, ValueError, TypeError):
+            # Skip rows with a malformed/out-of-range timestamp.
+            continue
+        entries_considered += 1
+
+        domain = normalize_web_domain(url or "")
+        if domain is None:
+            non_web_entries_skipped += 1
+            continue
+        web_entries += 1
+
+        hour_start = visited_at.replace(minute=0, second=0, microsecond=0)
+        buckets.setdefault(hour_start, {})
+        counts = buckets[hour_start]
+        counts[domain] = counts.get(domain, 0) + 1
+
+    summary_buckets = [
+        SummaryBucket(
+            hour=hour_start.isoformat(),
+            label=_hour_label(hour_start.hour),
+            total_web_visits=sum(counts.values()),
+            sites=[
+                SiteVisits(domain=domain, visits=visits)
+                for domain, visits in sorted(
+                    counts.items(), key=lambda item: (-item[1], item[0])
+                )
+            ],
+        )
+        for hour_start, counts in sorted(buckets.items())
+    ]
+
+    next_offset = plan.offset + plan.limit if has_more else None
+    return HistorySummary(
+        profile=plan.profile.name,
+        date=date_str,
+        group_by=group,
+        timezone=str(plan.tz),
+        entries_considered=entries_considered,
+        web_entries=web_entries,
+        non_web_entries_skipped=non_web_entries_skipped,
+        buckets=summary_buckets,
+        offset=plan.offset,
+        limit=plan.limit,
         has_more=has_more,
         next_offset=next_offset,
     )
@@ -444,4 +646,29 @@ def page_to_dict(page: HistoryPage) -> dict:
         "limit": page.limit,
         "has_more": page.has_more,
         "next_offset": page.next_offset,
+    }
+
+
+def summary_to_dict(summary: HistorySummary) -> dict:
+    return {
+        "profile": summary.profile,
+        "date": summary.date,
+        "group_by": summary.group_by,
+        "timezone": summary.timezone,
+        "entries_considered": summary.entries_considered,
+        "web_entries": summary.web_entries,
+        "non_web_entries_skipped": summary.non_web_entries_skipped,
+        "buckets": [
+            {
+                "hour": b.hour,
+                "label": b.label,
+                "total_web_visits": b.total_web_visits,
+                "sites": [{"domain": s.domain, "visits": s.visits} for s in b.sites],
+            }
+            for b in summary.buckets
+        ],
+        "offset": summary.offset,
+        "limit": summary.limit,
+        "has_more": summary.has_more,
+        "next_offset": summary.next_offset,
     }

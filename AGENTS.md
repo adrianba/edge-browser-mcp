@@ -7,12 +7,15 @@ design decisions, and the build/test workflow.
 ## What this project is
 
 A **stdio Model Context Protocol (MCP) server**, written in Python, that exposes
-**Microsoft Edge browsing history** to MCP clients. It provides two tools:
+**Microsoft Edge browsing history** to MCP clients. It provides three tools:
 
 - `list_profiles()` — list Edge browsing profiles (friendly names).
 - `get_history(profile, date, start_time=None, end_time=None, limit=10000, offset=0)`
   — a paginated page of per-visit history entries for one profile on one day, with
   an optional intra-day time window.
+- `get_history_summary(profile, date, start_time=None, end_time=None, group_by="hour", limit=10000, offset=0)`
+  — a privacy-preserving, domain-only aggregation of the same window, bucketed by
+  local hour (no full URLs, query strings or fragments; `http`/`https` only).
 
 It is read-only with respect to Edge's data and targets **Windows + Edge**.
 
@@ -141,11 +144,19 @@ tests, and only wire it through `server.py`.
 
 - `list_profiles() -> list[Profile]`
 - `get_history(profile, date_str, start_time=None, end_time=None, limit=DEFAULT_HISTORY_LIMIT, offset=0) -> HistoryPage`
+- `get_history_summary(profile, date_str, start_time=None, end_time=None, group_by="hour", limit=DEFAULT_HISTORY_LIMIT, offset=0) -> HistorySummary`
 - Dataclasses `Profile(name, directory, is_default)`,
   `HistoryEntry(visit_time, url, title, visit_count, typed_count, transition, url_id, visit_id)`,
-  and `HistoryPage(entries, offset, limit, has_more, next_offset)`
+  `HistoryPage(entries, offset, limit, has_more, next_offset)`,
+  `SiteVisits(domain, visits)`, `SummaryBucket(hour, label, total_web_visits, sites)`,
+  and `HistorySummary(profile, date, group_by, timezone, entries_considered,
+  web_entries, non_web_entries_skipped, buckets, offset, limit, has_more, next_offset)`
+- `get_history`/`get_history_summary` share `_plan_query` (profile/date/window/paging
+  resolution + path safety) and `_fetch_visit_rows` (snapshot + `LIMIT limit+1` page);
+  put new query behavior there rather than duplicating it.
 - Helpers (pure, unit-tested): `chrome_time_to_datetime`, `datetime_to_chrome_time`,
-  `decode_transition`, `_parse_time`, `_local_window_bounds`, `_is_safe_profile_dir`.
+  `decode_transition`, `normalize_web_domain`, `_hour_label`, `_parse_time`,
+  `_local_window_bounds`, `_is_safe_profile_dir`.
 - `EdgeHistoryError` — the only exception type that should reach `server.py`.
 
 `server.py` exposes `list_profiles` and `get_history` as `@mcp.tool()` wrappers

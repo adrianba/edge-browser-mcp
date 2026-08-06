@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.0]
+
+- Added a `get_history_summary` tool that returns an hour-by-hour, **domain-only**
+  summary of a day's browsing. It reuses the same profile/date/timezone/snapshot
+  and pagination logic as `get_history`, aggregates only `http`/`https` visits,
+  and never returns full URLs, query strings or fragments.
+- Added `normalize_web_domain()` to `edge.py`.
+
 ## [0.1.1]
 
 - Fixed Windows timezone handling so history filtering and returned timestamps
