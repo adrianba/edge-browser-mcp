@@ -21,9 +21,12 @@ import sqlite3
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Iterator
+from zoneinfo import ZoneInfo
+
+from tzlocal import get_localzone
 
 # Microseconds between 1601-01-01 (Chromium epoch) and 1970-01-01 (Unix epoch).
 _CHROME_EPOCH_OFFSET_US = 11_644_473_600 * 1_000_000
@@ -55,6 +58,34 @@ _TRANSITION_CORE_TYPES = {
 
 class EdgeHistoryError(Exception):
     """Raised for expected, user-facing errors (e.g. unknown profile)."""
+
+
+def local_timezone() -> tzinfo:
+    """Resolve the local timezone explicitly, without relying on Python's process-local TZ.
+
+    Resolution order:
+    1. ``EDGE_HISTORY_TIMEZONE`` env var (IANA name, e.g. ``America/Los_Angeles``).
+    2. OS-level timezone via ``tzlocal.get_localzone()`` (maps Windows timezone IDs
+       to IANA on Windows; reads ``/etc/localtime`` or ``TZ`` on Linux/macOS).
+
+    Raises :class:`EdgeHistoryError` if resolution fails.
+    """
+    override = os.environ.get("EDGE_HISTORY_TIMEZONE")
+    if override:
+        try:
+            return ZoneInfo(override)
+        except (KeyError, ValueError) as exc:
+            raise EdgeHistoryError(
+                f"Invalid EDGE_HISTORY_TIMEZONE={override!r}: {exc}"
+            ) from exc
+
+    try:
+        return get_localzone()
+    except Exception as exc:
+        raise EdgeHistoryError(
+            f"Unable to determine local timezone: {exc}. "
+            "Set EDGE_HISTORY_TIMEZONE to an IANA timezone (e.g. America/Los_Angeles)."
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -102,13 +133,15 @@ def user_data_dir() -> Path:
     return Path(local) / "Microsoft" / "Edge" / "User Data"
 
 
-def chrome_time_to_datetime(chrome_us: int, tz: timezone | None = None) -> datetime:
+def chrome_time_to_datetime(chrome_us: int, tz: tzinfo | None = None) -> datetime:
     """Convert a Chromium microsecond timestamp to an aware ``datetime``.
 
-    ``tz`` defaults to the local machine timezone.
+    ``tz`` defaults to the resolved local timezone (see :func:`local_timezone`).
     """
     unix_us = chrome_us - _CHROME_EPOCH_OFFSET_US
     dt_utc = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=unix_us)
+    if tz is None:
+        tz = local_timezone()
     return dt_utc.astimezone(tz)
 
 
@@ -136,30 +169,31 @@ def _parse_time(value: str) -> time:
 
 
 def _local_window_bounds(
-    day: date, start_time: str | None, end_time: str | None
+    day: date, start_time: str | None, end_time: str | None,
+    tz: tzinfo | None = None,
 ) -> tuple[datetime, datetime]:
     """Return DST-correct local [start, end) datetimes for a sub-window of ``day``.
 
     ``start_time``/``end_time`` are optional ``HH:MM`` strings. Defaults span the
     whole day: start at ``00:00`` and end at the next day's ``00:00`` (exclusive).
-    Naive local datetimes are converted with ``.astimezone()`` so the OS applies
-    the correct UTC offset for that date (DST-aware).
+    Aware datetimes are constructed directly with ``tz`` so that Python's
+    process-local timezone is never consulted.
     """
+    if tz is None:
+        tz = local_timezone()
+
     if start_time is None:
-        start = datetime(day.year, day.month, day.day).astimezone()
+        start = datetime.combine(day, time.min, tzinfo=tz)
     else:
         t = _parse_time(start_time)
-        start = datetime(
-            day.year, day.month, day.day, t.hour, t.minute, t.second
-        ).astimezone()
+        start = datetime.combine(day, t, tzinfo=tz)
 
     if end_time is None:
-        end = (datetime(day.year, day.month, day.day) + timedelta(days=1)).astimezone()
+        next_day = day + timedelta(days=1)
+        end = datetime.combine(next_day, time.min, tzinfo=tz)
     else:
         t = _parse_time(end_time)
-        end = datetime(
-            day.year, day.month, day.day, t.hour, t.minute, t.second
-        ).astimezone()
+        end = datetime.combine(day, t, tzinfo=tz)
 
     if start >= end:
         raise EdgeHistoryError(
@@ -297,7 +331,10 @@ def get_history(
 ) -> HistoryPage:
     """Return a page of per-visit history entries for ``profile`` on a day.
 
-    The day's boundaries are computed in the local machine timezone (DST-aware).
+    The day's boundaries are computed in the local timezone as resolved by
+    :func:`local_timezone` (DST-aware). Override with the
+    ``EDGE_HISTORY_TIMEZONE`` environment variable (IANA name).
+
     Optional ``start_time``/``end_time`` (``HH:MM``, local) narrow the query to a
     sub-window of the day; by default the whole day is used.
 
@@ -315,7 +352,8 @@ def get_history(
     if not offset or offset < 0:
         offset = 0
 
-    start, end = _local_window_bounds(day, start_time, end_time)
+    tz = local_timezone()
+    start, end = _local_window_bounds(day, start_time, end_time, tz=tz)
     start_us = datetime_to_chrome_time(start)
     end_us = datetime_to_chrome_time(end)
 
@@ -360,7 +398,7 @@ def get_history(
         for row in rows[:limit]:
             visit_id, visit_time, transition, url_id, url, title, visit_count, typed_count = row
             try:
-                visit_iso = chrome_time_to_datetime(visit_time).isoformat()
+                visit_iso = chrome_time_to_datetime(visit_time, tz=tz).isoformat()
             except (OverflowError, OSError, ValueError, TypeError):
                 # Skip rows with a malformed/out-of-range timestamp.
                 continue
