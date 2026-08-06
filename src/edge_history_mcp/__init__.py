@@ -7,6 +7,7 @@ from .edge import (
     Profile,
     get_history,
     list_profiles,
+    local_timezone,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "Profile",
     "get_history",
     "list_profiles",
+    "local_timezone",
 ]

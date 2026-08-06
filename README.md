@@ -69,7 +69,11 @@ narrowed to an intra-day **time window**.
 
 - `profile` — friendly name from `list_profiles`, or a directory id.
 - `date` — `YYYY-MM-DD`. Day boundaries are interpreted in the **local machine
-  timezone** (DST-aware).
+  timezone** (DST-aware). The server determines the local timezone from the OS
+  (via `tzlocal`) rather than relying on Python's process-local timezone, which
+  can be incorrect in some Windows/Scout environments. Override with the
+  `EDGE_HISTORY_TIMEZONE` environment variable (IANA name, e.g.
+  `America/Los_Angeles`).
 - `start_time` — optional lower bound within the day, `HH:MM` (24-hour, local).
   Defaults to the start of the day.
 - `end_time` — optional upper bound within the day, `HH:MM` (local, **exclusive**).
@@ -248,7 +252,12 @@ Browsing history is sensitive personal data. Be aware:
   `EDGE_USER_DATA_DIR` environment variable (useful for testing).
 - `Guest Profile` and `System Profile` are excluded from `list_profiles`.
 - Chromium stores timestamps as microseconds since 1601-01-01 UTC; the server
-  converts these to local time.
+  converts these to local time using the OS timezone (determined via `tzlocal`,
+  not Python's process-local timezone). Override with `EDGE_HISTORY_TIMEZONE`.
+- The MCP SDK dependency is pinned to `mcp[cli]>=1.2.0,<2.0.0` because the
+  server uses the MCP 1.x `FastMCP` API (`mcp.server.fastmcp`). MCP 2.x
+  removed this module; do not upgrade until the server is migrated to the 2.x
+  API.
 
 ## Development
 
