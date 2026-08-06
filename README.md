@@ -39,7 +39,7 @@ copilot              # start a session and ask it to use the edge-history tools
 To pin to a released version (recommended for stability), append a tag:
 
 ```sh
-copilot mcp add edge-history -- uvx --from git+https://github.com/adrianba/edge-browser-mcp@v0.1.0 edge-history-mcp
+copilot mcp add edge-history -- uvx --from git+https://github.com/adrianba/edge-browser-mcp@v0.1.1 edge-history-mcp
 ```
 
 ## Requirements
