@@ -360,3 +360,203 @@ def test_dst_boundary_spring_forward(tmp_path: Path, monkeypatch: pytest.MonkeyP
     offsets = {e.visit_time[-6:] for e in page.entries}
     assert "-05:00" in offsets  # EST
     assert "-04:00" in offsets  # EDT
+
+
+# ---------------------------------------------------------------------------
+# get_history_summary: privacy-preserving, domain-only aggregation
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_web_domain_strips_www_query_and_fragment() -> None:
+    assert edge.normalize_web_domain("https://www.github.com/a?b=c#d") == "github.com"
+    assert edge.normalize_web_domain("http://GitHub.COM/path") == "github.com"
+    assert edge.normalize_web_domain("https://sub.example.com:8443/x") == "sub.example.com"
+    # Credentials in the userinfo component are dropped along with the path.
+    assert edge.normalize_web_domain("https://alice@example.com/x?t=1") == "example.com"
+    assert edge.normalize_web_domain("https://example.com./") == "example.com"
+
+
+def test_normalize_web_domain_rejects_non_web() -> None:
+    assert edge.normalize_web_domain("") is None
+    assert edge.normalize_web_domain("file:///C:/tmp/a.txt") is None
+    assert edge.normalize_web_domain("edge://settings") is None
+    assert edge.normalize_web_domain("chrome://newtab") is None
+    assert edge.normalize_web_domain("extension://abcdef/page.html") is None
+    assert edge.normalize_web_domain("about:blank") is None
+    assert edge.normalize_web_domain("https://") is None
+    assert edge.normalize_web_domain("https://[oops") is None
+
+
+def test_hour_label() -> None:
+    assert edge._hour_label(0) == "12 AM"
+    assert edge._hour_label(8) == "8 AM"
+    assert edge._hour_label(12) == "12 PM"
+    assert edge._hour_label(23) == "11 PM"
+
+
+@pytest.fixture()
+def summary_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Fake Edge install with a mix of web and non-web visits across two hours."""
+    monkeypatch.setenv("EDGE_HISTORY_TIMEZONE", "America/Los_Angeles")
+    tz = ZoneInfo("America/Los_Angeles")
+
+    base = tmp_path / "User Data"
+    (base / "Default").mkdir(parents=True)
+    local_state = {"profile": {"info_cache": {"Default": {"name": "Personal"}}}}
+    (base / "Local State").write_text(json.dumps(local_state), encoding="utf-8")
+
+    def ts(hour: int, minute: int) -> int:
+        return edge.datetime_to_chrome_time(
+            datetime(2026, 8, 5, hour, minute, tzinfo=tz)
+        )
+
+    _make_history_db(
+        base / "Default" / "History",
+        [
+            (1, 10, ts(8, 0), 0, "https://www.github.com/a?token=secret#frag", "A", 1, 0),
+            (2, 11, ts(8, 10), 0, "https://github.com/b", "B", 1, 0),
+            (3, 12, ts(8, 20), 0, "https://map.pscleanair.org/", "Map", 1, 0),
+            (4, 13, ts(8, 30), 0, "edge://settings", "Settings", 1, 0),
+            (5, 14, ts(8, 40), 0, "file:///C:/tmp/notes.txt", "Notes", 1, 0),
+            (6, 15, ts(9, 5), 0, "https://example.com/x", "X", 1, 0),
+        ],
+    )
+    monkeypatch.setenv("EDGE_USER_DATA_DIR", str(base))
+    return base
+
+
+def test_summary_groups_by_hour_and_redacts_urls(summary_env: Path) -> None:
+    summary = edge.get_history_summary("Personal", "2026-08-05")
+
+    assert summary.profile == "Personal"
+    assert summary.date == "2026-08-05"
+    assert summary.group_by == "hour"
+    assert summary.timezone == "America/Los_Angeles"
+    assert summary.entries_considered == 6
+    assert summary.web_entries == 4
+    assert summary.non_web_entries_skipped == 2
+
+    assert [b.label for b in summary.buckets] == ["8 AM", "9 AM"]
+    assert [b.hour for b in summary.buckets] == [
+        "2026-08-05T08:00:00-07:00",
+        "2026-08-05T09:00:00-07:00",
+    ]
+
+    first = summary.buckets[0]
+    assert first.total_web_visits == 3
+    # Sorted by visits descending, then domain ascending; www. is normalized away.
+    assert [(s.domain, s.visits) for s in first.sites] == [
+        ("github.com", 2),
+        ("map.pscleanair.org", 1),
+    ]
+    assert summary.buckets[1].total_web_visits == 1
+
+    # No URL detail anywhere in the serialized output.
+    serialized = json.dumps(edge.summary_to_dict(summary))
+    assert "token=secret" not in serialized
+    assert "https://" not in serialized
+    assert "frag" not in serialized
+
+
+def test_summary_time_window(summary_env: Path) -> None:
+    summary = edge.get_history_summary(
+        "Personal", "2026-08-05", start_time="09:00"
+    )
+    assert [b.label for b in summary.buckets] == ["9 AM"]
+    assert summary.entries_considered == 1
+    assert summary.web_entries == 1
+
+
+def test_summary_pagination_metadata(summary_env: Path) -> None:
+    page1 = edge.get_history_summary("Personal", "2026-08-05", limit=2)
+    assert page1.limit == 2
+    assert page1.offset == 0
+    assert page1.has_more is True
+    assert page1.next_offset == 2
+    assert page1.entries_considered == 2
+    assert [(s.domain, s.visits) for s in page1.buckets[0].sites] == [
+        ("github.com", 2)
+    ]
+
+    page2 = edge.get_history_summary(
+        "Personal", "2026-08-05", limit=2, offset=page1.next_offset
+    )
+    assert page2.offset == 2
+    assert page2.has_more is True
+    assert page2.next_offset == 4
+    # Rows 3 and 4: one web (map) and one edge:// URL.
+    assert page2.web_entries == 1
+    assert page2.non_web_entries_skipped == 1
+
+    page3 = edge.get_history_summary(
+        "Personal", "2026-08-05", limit=2, offset=page2.next_offset
+    )
+    assert page3.has_more is False
+    assert page3.next_offset is None
+
+
+def test_summary_empty_day(summary_env: Path) -> None:
+    summary = edge.get_history_summary("Personal", "2026-08-04")
+    assert summary.buckets == []
+    assert summary.entries_considered == 0
+    assert summary.web_entries == 0
+    assert summary.non_web_entries_skipped == 0
+    assert summary.has_more is False
+    assert summary.next_offset is None
+
+
+def test_summary_invalid_group_by(summary_env: Path) -> None:
+    with pytest.raises(edge.EdgeHistoryError):
+        edge.get_history_summary("Personal", "2026-08-05", group_by="day")
+
+
+def test_summary_unknown_profile(summary_env: Path) -> None:
+    with pytest.raises(edge.EdgeHistoryError):
+        edge.get_history_summary("Nonexistent", "2026-08-05")
+
+
+def test_summary_invalid_date(summary_env: Path) -> None:
+    with pytest.raises(edge.EdgeHistoryError):
+        edge.get_history_summary("Personal", "05-08-2026")
+
+
+def test_summary_dst_boundary_buckets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hour buckets across a DST spring-forward keep the correct local offsets."""
+    monkeypatch.setenv("EDGE_HISTORY_TIMEZONE", "America/New_York")
+    tz = ZoneInfo("America/New_York")
+
+    base = tmp_path / "User Data"
+    (base / "Default").mkdir(parents=True)
+    local_state = {"profile": {"info_cache": {"Default": {"name": "Personal"}}}}
+    (base / "Local State").write_text(json.dumps(local_state), encoding="utf-8")
+
+    t1 = edge.datetime_to_chrome_time(datetime(2024, 3, 10, 1, 30, tzinfo=tz))
+    t2 = edge.datetime_to_chrome_time(datetime(2024, 3, 10, 3, 30, tzinfo=tz))
+    _make_history_db(
+        base / "Default" / "History",
+        [
+            (1, 10, t1, 0, "https://before.example.com/a", "Before", 1, 0),
+            (2, 11, t2, 0, "https://after.example.com/b", "After", 1, 0),
+        ],
+    )
+    monkeypatch.setenv("EDGE_USER_DATA_DIR", str(base))
+
+    summary = edge.get_history_summary("Personal", "2024-03-10")
+    assert [b.hour for b in summary.buckets] == [
+        "2024-03-10T01:00:00-05:00",  # EST, before spring forward
+        "2024-03-10T03:00:00-04:00",  # EDT, after spring forward
+    ]
+    assert [b.label for b in summary.buckets] == ["1 AM", "3 AM"]
+    assert summary.web_entries == 2
+
+
+def test_summary_shares_get_history_window(edge_env: Path) -> None:
+    """The summary sees exactly the same visits get_history returns."""
+    page = edge.get_history("Personal", "2024-03-15")
+    summary = edge.get_history_summary("Personal", "2024-03-15")
+    assert summary.entries_considered == len(page.entries)
+    assert sum(b.total_web_visits for b in summary.buckets) == len(page.entries)
+    assert [(s.domain, s.visits) for b in summary.buckets for s in b.sites] == [
+        ("example.com", 1),
+        ("example.com", 1),
+    ]
