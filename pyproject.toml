@@ -1,6 +1,6 @@
 [project]
 name = "edge-history-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "Stdio MCP server exposing Microsoft Edge browsing history per profile"
 readme = "README.md"
 license = "MIT"
