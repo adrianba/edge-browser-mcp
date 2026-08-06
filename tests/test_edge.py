@@ -560,3 +560,124 @@ def test_summary_shares_get_history_window(edge_env: Path) -> None:
         ("example.com", 1),
         ("example.com", 1),
     ]
+
+
+# ---------------------------------------------------------------------------
+# get_history_summary: bounded page-title samples
+# ---------------------------------------------------------------------------
+
+
+def test_clean_title_trims_skips_empty_and_truncates() -> None:
+    assert edge._clean_title("  Pull requests  ") == "Pull requests"
+    assert edge._clean_title(None) is None
+    assert edge._clean_title("") is None
+    assert edge._clean_title("   ") is None
+
+    long_title = "x" * (edge.MAX_TITLE_LENGTH + 50)
+    cleaned = edge._clean_title(long_title)
+    assert cleaned is not None
+    assert len(cleaned) == edge.MAX_TITLE_LENGTH
+    assert cleaned.endswith("\u2026")
+
+
+@pytest.fixture()
+def titles_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Fake Edge install with repeated, empty and over-long page titles."""
+    monkeypatch.setenv("EDGE_HISTORY_TIMEZONE", "America/Los_Angeles")
+    tz = ZoneInfo("America/Los_Angeles")
+
+    base = tmp_path / "User Data"
+    (base / "Default").mkdir(parents=True)
+    local_state = {"profile": {"info_cache": {"Default": {"name": "Personal"}}}}
+    (base / "Local State").write_text(json.dumps(local_state), encoding="utf-8")
+
+    def ts(hour: int, minute: int) -> int:
+        return edge.datetime_to_chrome_time(
+            datetime(2026, 8, 5, hour, minute, tzinfo=tz)
+        )
+
+    long_title = "L" * (edge.MAX_TITLE_LENGTH + 40)
+    _make_history_db(
+        base / "Default" / "History",
+        [
+            (1, 10, ts(8, 0), 0, "https://github.com/pulls", "Pull requests", 1, 0),
+            # Same title again (different URL): must be deduplicated.
+            (2, 11, ts(8, 5), 0, "https://www.github.com/other", "Pull requests", 1, 0),
+            (3, 12, ts(8, 10), 0, "https://github.com/issues", "  Issues  ", 1, 0),
+            (4, 13, ts(8, 15), 0, "https://github.com/actions", "Actions", 1, 0),
+            (5, 14, ts(8, 20), 0, "https://github.com/wiki", "Wiki", 1, 0),
+            # Empty and whitespace-only titles must be skipped.
+            (6, 15, ts(8, 25), 0, "https://example.com/a", "", 1, 0),
+            (7, 16, ts(8, 30), 0, "https://example.com/b", "   ", 1, 0),
+            (8, 17, ts(9, 0), 0, "https://longtitle.example.com/x", long_title, 1, 0),
+        ],
+    )
+    monkeypatch.setenv("EDGE_USER_DATA_DIR", str(base))
+    return base
+
+
+def test_summary_includes_sample_titles_by_default(titles_env: Path) -> None:
+    summary = edge.get_history_summary("Personal", "2026-08-05")
+    sites = {s.domain: s for s in summary.buckets[0].sites}
+
+    github = sites["github.com"]
+    assert github.visits == 5
+    # Deduplicated, first-seen order, trimmed, capped at the default of 3.
+    assert github.sample_titles == ["Pull requests", "Issues", "Actions"]
+
+    # Empty/whitespace-only titles are skipped entirely.
+    assert sites["example.com"].visits == 2
+    assert sites["example.com"].sample_titles == []
+
+
+def test_summary_titles_are_truncated(titles_env: Path) -> None:
+    summary = edge.get_history_summary("Personal", "2026-08-05", start_time="09:00")
+    site = summary.buckets[0].sites[0]
+    assert site.domain == "longtitle.example.com"
+    assert len(site.sample_titles) == 1
+    assert len(site.sample_titles[0]) == edge.MAX_TITLE_LENGTH
+    assert site.sample_titles[0].endswith("\u2026")
+
+
+def test_summary_include_titles_false_omits_titles(titles_env: Path) -> None:
+    summary = edge.get_history_summary(
+        "Personal", "2026-08-05", include_titles=False
+    )
+    assert all(
+        s.sample_titles == [] for b in summary.buckets for s in b.sites
+    )
+    # Counts are unaffected.
+    sites = {s.domain: s.visits for s in summary.buckets[0].sites}
+    assert sites["github.com"] == 5
+
+    serialized = edge.summary_to_dict(summary)
+    assert serialized["buckets"][0]["sites"][0]["sample_titles"] == []
+
+
+def test_summary_max_titles_per_site_limits_and_clamps(titles_env: Path) -> None:
+    summary = edge.get_history_summary(
+        "Personal", "2026-08-05", max_titles_per_site=1
+    )
+    github = {s.domain: s for s in summary.buckets[0].sites}["github.com"]
+    assert github.sample_titles == ["Pull requests"]
+
+    # Non-positive values behave like include_titles=False.
+    zero = edge.get_history_summary("Personal", "2026-08-05", max_titles_per_site=0)
+    assert all(s.sample_titles == [] for b in zero.buckets for s in b.sites)
+
+    # Values above the hard cap are clamped, not honored verbatim.
+    many = edge.get_history_summary("Personal", "2026-08-05", max_titles_per_site=100)
+    github_many = {s.domain: s for s in many.buckets[0].sites}["github.com"]
+    assert len(github_many.sample_titles) <= edge.MAX_TITLES_PER_SITE
+    assert github_many.sample_titles == ["Pull requests", "Issues", "Actions", "Wiki"]
+
+
+def test_summary_titles_do_not_leak_urls(summary_env: Path) -> None:
+    summary = edge.get_history_summary("Personal", "2026-08-05")
+    serialized = json.dumps(edge.summary_to_dict(summary))
+    assert "token=secret" not in serialized
+    assert "https://" not in serialized
+    assert "frag" not in serialized
+    assert "/a" not in serialized
+    # Titles are still present.
+    assert "A" in [t for b in summary.buckets for s in b.sites for t in s.sample_titles]

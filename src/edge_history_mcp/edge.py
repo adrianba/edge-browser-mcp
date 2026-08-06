@@ -20,7 +20,7 @@ import shutil
 import sqlite3
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Iterator
@@ -35,6 +35,12 @@ _CHROME_EPOCH_OFFSET_US = 11_644_473_600 * 1_000_000
 # Default and hard cap on the number of history entries returned per query.
 DEFAULT_HISTORY_LIMIT = 10_000
 MAX_HISTORY_LIMIT = 50_000
+
+# Bounds on the page-title samples included in a summary. Titles are text only
+# (never URLs), and are capped so summaries stay small and predictable.
+DEFAULT_MAX_TITLES_PER_SITE = 3
+MAX_TITLES_PER_SITE = 10
+MAX_TITLE_LENGTH = 160
 
 # Profile directories that are not real browsing profiles.
 _NON_BROWSING_PROFILES = {"Guest Profile", "System Profile"}
@@ -131,6 +137,7 @@ class SiteVisits:
 
     domain: str
     visits: int
+    sample_titles: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -218,6 +225,23 @@ def normalize_web_domain(url: str) -> str | None:
     if host.startswith("www."):
         host = host[4:]
     return host or None
+
+
+def _clean_title(title: str | None) -> str | None:
+    """Normalize a page title for inclusion in a summary, or ``None`` to skip it.
+
+    Surrounding whitespace is trimmed, empty/whitespace-only titles are skipped,
+    and overly long titles are truncated to :data:`MAX_TITLE_LENGTH` characters
+    with a trailing ellipsis so buckets stay compact.
+    """
+    if not title:
+        return None
+    cleaned = title.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_TITLE_LENGTH:
+        cleaned = cleaned[: MAX_TITLE_LENGTH - 1].rstrip() + "\u2026"
+    return cleaned
 
 
 def _hour_label(hour: int) -> str:
@@ -540,6 +564,22 @@ def get_history(
     )
 
 
+@dataclass
+class _SiteAccumulator:
+    """Mutable per-domain aggregation state used while building a summary."""
+
+    visits: int = 0
+    titles: list[str] = field(default_factory=list)
+
+    def add_title(self, title: str | None, cap: int) -> None:
+        """Record a cleaned title, deduplicated and capped, in first-seen order."""
+        if title is None or len(self.titles) >= cap:
+            return
+        if title in self.titles:
+            return
+        self.titles.append(title)
+
+
 def get_history_summary(
     profile: str,
     date_str: str,
@@ -548,6 +588,8 @@ def get_history_summary(
     group_by: str = "hour",
     limit: int = DEFAULT_HISTORY_LIMIT,
     offset: int = 0,
+    include_titles: bool = True,
+    max_titles_per_site: int = DEFAULT_MAX_TITLES_PER_SITE,
 ) -> HistorySummary:
     """Return a privacy-preserving, domain-only summary of a page of history.
 
@@ -563,6 +605,12 @@ def get_history_summary(
     ``group_by`` currently supports ``"hour"`` only: visits are bucketed by the
     local hour they occurred in, ordered ascending, and the domains inside each
     bucket are sorted by visit count descending then domain ascending.
+
+    Each site entry also carries up to ``max_titles_per_site`` deduplicated page
+    titles (``sample_titles``, in first-seen order) to give textual context
+    without exposing URLs. Set ``include_titles=False`` (or a non-positive
+    ``max_titles_per_site``) to get empty title lists; the per-site cap is
+    clamped to :data:`MAX_TITLES_PER_SITE`.
     """
     group = (group_by or "hour").strip().lower()
     if group != "hour":
@@ -570,17 +618,22 @@ def get_history_summary(
             f"Unsupported group_by {group_by!r}; supported values: 'hour'."
         )
 
+    if not include_titles or max_titles_per_site <= 0:
+        title_cap = 0
+    else:
+        title_cap = min(max_titles_per_site, MAX_TITLES_PER_SITE)
+
     plan = _plan_query(profile, date_str, start_time, end_time, limit, offset)
     rows, has_more = _fetch_visit_rows(plan)
 
     entries_considered = 0
     web_entries = 0
     non_web_entries_skipped = 0
-    # hour start -> domain -> visit count
-    buckets: dict[datetime, dict[str, int]] = {}
+    # hour start -> domain -> _SiteAccumulator
+    buckets: dict[datetime, dict[str, _SiteAccumulator]] = {}
 
     for row in rows:
-        visit_time, url = row[1], row[4]
+        visit_time, url, title = row[1], row[4], row[5]
         try:
             visited_at = chrome_time_to_datetime(visit_time, tz=plan.tz)
         except (OverflowError, OSError, ValueError, TypeError):
@@ -595,23 +648,32 @@ def get_history_summary(
         web_entries += 1
 
         hour_start = visited_at.replace(minute=0, second=0, microsecond=0)
-        buckets.setdefault(hour_start, {})
-        counts = buckets[hour_start]
-        counts[domain] = counts.get(domain, 0) + 1
+        sites = buckets.setdefault(hour_start, {})
+        site = sites.get(domain)
+        if site is None:
+            site = _SiteAccumulator()
+            sites[domain] = site
+        site.visits += 1
+        if title_cap:
+            site.add_title(_clean_title(title), title_cap)
 
     summary_buckets = [
         SummaryBucket(
             hour=hour_start.isoformat(),
             label=_hour_label(hour_start.hour),
-            total_web_visits=sum(counts.values()),
+            total_web_visits=sum(site.visits for site in sites.values()),
             sites=[
-                SiteVisits(domain=domain, visits=visits)
-                for domain, visits in sorted(
-                    counts.items(), key=lambda item: (-item[1], item[0])
+                SiteVisits(
+                    domain=domain,
+                    visits=site.visits,
+                    sample_titles=list(site.titles),
+                )
+                for domain, site in sorted(
+                    sites.items(), key=lambda item: (-item[1].visits, item[0])
                 )
             ],
         )
-        for hour_start, counts in sorted(buckets.items())
+        for hour_start, sites in sorted(buckets.items())
     ]
 
     next_offset = plan.offset + plan.limit if has_more else None
@@ -663,7 +725,14 @@ def summary_to_dict(summary: HistorySummary) -> dict:
                 "hour": b.hour,
                 "label": b.label,
                 "total_web_visits": b.total_web_visits,
-                "sites": [{"domain": s.domain, "visits": s.visits} for s in b.sites],
+                "sites": [
+                    {
+                        "domain": s.domain,
+                        "visits": s.visits,
+                        "sample_titles": list(s.sample_titles),
+                    }
+                    for s in b.sites
+                ],
             }
             for b in summary.buckets
         ],

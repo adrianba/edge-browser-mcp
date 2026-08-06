@@ -41,7 +41,7 @@ copilot              # start a session and ask it to use the edge-history tools
 To pin to a released version (recommended for stability), append a tag:
 
 ```sh
-copilot mcp add edge-history -- uvx --from git+https://github.com/adrianba/edge-browser-mcp@v0.2.0 edge-history-mcp
+copilot mcp add edge-history -- uvx --from git+https://github.com/adrianba/edge-browser-mcp@v0.2.1 edge-history-mcp
 ```
 
 ## Requirements
@@ -120,21 +120,28 @@ end_time="10:00")`.
 > questions like "what did I browse today?", prefer `get_history_summary` below
 > and only reach for `get_history` when specific URLs or titles are needed.
 
-### `get_history_summary(profile, date, start_time=None, end_time=None, group_by="hour", limit=10000, offset=0)`
+### `get_history_summary(profile, date, start_time=None, end_time=None, group_by="hour", limit=10000, offset=0, include_titles=True, max_titles_per_site=3)`
 
 Returns an **aggregated, privacy-preserving** view of the same window as
-`get_history`: visits grouped into local-time hour buckets with **domains only**.
+`get_history`: visits grouped into local-time hour buckets with **domains only**,
+plus a small sample of page titles per domain for context.
 
 It intentionally returns **no full URLs, query strings or fragments** — only
-normalized domains (e.g. `www.github.com` -> `github.com`). Only `http`/`https`
-visits are aggregated; `file:`, `edge:`, `chrome:`, extension and other non-web
-URLs are excluded (and counted so clients can explain the omission).
+normalized domains (e.g. `www.github.com` -> `github.com`) and bounded page-title
+samples. Only `http`/`https` visits are aggregated; `file:`, `edge:`, `chrome:`,
+extension and other non-web URLs are excluded (and counted so clients can explain
+the omission). Full per-visit URLs are available only through `get_history`, and
+may contain sensitive data.
 
 - `profile`, `date`, `start_time`, `end_time`, `limit`, `offset` — identical
   semantics to `get_history` (same profile resolution, DST-aware local day/window
   boundaries, limit cap and pagination; `limit`/`offset` page over the underlying
   visit rows).
 - `group_by` — bucket granularity. Currently only `"hour"` is supported.
+- `include_titles` — include `sample_titles` for each domain (default `true`).
+  Set to `false` for domains and counts only.
+- `max_titles_per_site` — maximum sample titles per domain per bucket (default
+  `3`, capped at `10`). Values `<= 0` return empty title lists.
 
 The result is an object:
 
@@ -159,7 +166,11 @@ Each bucket contains:
 | `hour`             | Local ISO-8601 timestamp of the start of the hour.                       |
 | `label`            | Friendly hour label, e.g. `8 AM`.                                        |
 | `total_web_visits` | Number of web visits in the bucket.                                      |
-| `sites`            | `{ "domain", "visits" }` entries, sorted by visits descending then domain ascending. |
+| `sites`            | `{ "domain", "visits", "sample_titles" }` entries, sorted by visits descending then domain ascending. |
+
+`sample_titles` holds up to `max_titles_per_site` page titles seen for that domain
+in that bucket: deduplicated, in first-seen order, whitespace-trimmed, empty titles
+skipped, and truncated to 160 characters. Titles are page text only — never URLs.
 
 Example:
 
@@ -178,8 +189,16 @@ Example:
       "label": "8 AM",
       "total_web_visits": 48,
       "sites": [
-        { "domain": "map.pscleanair.org", "visits": 47 },
-        { "domain": "inciweb.nwcg.gov", "visits": 1 }
+        {
+          "domain": "map.pscleanair.org",
+          "visits": 47,
+          "sample_titles": ["Puget Sound Clean Air Agency Map"]
+        },
+        {
+          "domain": "inciweb.nwcg.gov",
+          "visits": 1,
+          "sample_titles": ["InciWeb - Incident Information System"]
+        }
       ]
     }
   ],
@@ -321,7 +340,10 @@ Browsing history is sensitive personal data. Be aware:
   and only request full URLs when they are actually needed.
 - `get_history_summary` is the lower-risk default: it deliberately returns
   **domains only**, dropping paths, query strings and fragments, and skips
-  non-web (`file:`, `edge:`, `chrome:`, extension) URLs entirely.
+  non-web (`file:`, `edge:`, `chrome:`, extension) URLs entirely. It adds a small
+  sample of page titles per domain for context; titles can still be descriptive,
+  so use `include_titles=False` if even that is too much. Full per-visit URLs are
+  only ever returned by `get_history`.
 - A plaintext copy of the `History` database is written to a temporary directory
   for the duration of each query and then deleted.
 - Reads are strictly read-only; Edge's own data is never modified.
