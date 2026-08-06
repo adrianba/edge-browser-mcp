@@ -159,9 +159,11 @@ tests, and only wire it through `server.py`.
   `_local_window_bounds`, `_is_safe_profile_dir`.
 - `EdgeHistoryError` — the only exception type that should reach `server.py`.
 
-`server.py` exposes `list_profiles` and `get_history` as `@mcp.tool()` wrappers
-returning plain dicts (via `profile_to_dict` / `page_to_dict`). `get_history`
-returns the `HistoryPage` shape as a dict (`entries` + paging metadata).
+`server.py` exposes `list_profiles`, `get_history`, and `get_history_summary` as
+`@mcp.tool()` wrappers returning plain dicts (via `profile_to_dict` /
+`page_to_dict` / `summary_to_dict`). `get_history` returns the `HistoryPage`
+shape as a dict (`entries` + paging metadata); `get_history_summary` returns the
+`HistorySummary` shape (metadata + `buckets` + paging metadata).
 
 ## Build, run, and test
 
