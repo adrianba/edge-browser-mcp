@@ -80,6 +80,8 @@ def local_timezone() -> tzinfo:
             ) from exc
 
     try:
+        # tzlocal>=5.0 on Python 3.9+ returns zoneinfo-compatible objects,
+        # so datetime.combine(..., tzinfo=tz) works correctly (no pytz anti-pattern).
         return get_localzone()
     except Exception as exc:
         raise EdgeHistoryError(
